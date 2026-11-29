@@ -29,7 +29,7 @@ def test_postprocessing_retry_has_single_except():
     # by the next `\n<spaces>else:` at the same indent as the try block.
     # DOTALL makes `.` match newlines so the whole try/except body is one match.
     match = re.search(
-        r"try:\s*\n\s+transfer_files_async\.delay\(item\.hash\).*?(?=\n\s+else:)",
+        r"try:\s*\n\s+dispatch_transfer\(item\.hash\).*?(?=\n\s+else:)",
         tasks_py,
         re.DOTALL,
     )

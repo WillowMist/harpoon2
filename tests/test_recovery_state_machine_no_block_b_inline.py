@@ -15,11 +15,13 @@ def test_block_b_requeues_via_delay_only():
     """PIPE-04: the recovery path uses transfer_files_async.delay() and
     nothing else — no inline extraction / post-process / completion logic."""
     src = inspect.getsource(check_stalled_transfers)
-    # The recovery path must still dispatch transfer_files_async.delay()
-    # (this is the contract — see AGENTS.md "Transfer Pipeline Architecture").
-    assert "transfer_files_async.delay" in src, (
-        "check_stalled_transfers must still dispatch transfer_files_async.delay() "
-        "for recovery — that is PIPE-04's 're-queue, don't reimplement'."
+    # The recovery path must still dispatch transfer_files_async (via the
+    # size-aware dispatch_transfer helper) — that is PIPE-04's 're-queue,
+    # don't reimplement'.
+    assert "dispatch_transfer" in src, (
+        "check_stalled_transfers must still dispatch transfer_files_async "
+        "(via dispatch_transfer) for recovery — that is PIPE-04's "
+        "'re-queue, don't reimplement'."
     )
     # ...and must NOT inline any of the three operations.
     assert "process_zip_archives(" not in src, (

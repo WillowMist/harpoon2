@@ -80,12 +80,12 @@ def test_60s_cooldown_blocks_second_check(db):
     with freeze_time(start) as frozen:
         # 30s in: still inside the 60s cooldown, the check skips the item.
         frozen.tick(delta=datetime.timedelta(seconds=30))
-        with patch('itemqueue.tasks.transfer_files_async.delay') as mock_delay:
+        with patch('itemqueue.tasks.dispatch_transfer') as mock_delay:
             check_stalled_transfers()
         mock_delay.assert_not_called()
 
         # 61s in: cooldown elapsed, the check recovers the item and dispatches.
         frozen.tick(delta=datetime.timedelta(seconds=31))
-        with patch('itemqueue.tasks.transfer_files_async.delay') as mock_delay2:
+        with patch('itemqueue.tasks.dispatch_transfer') as mock_delay2:
             check_stalled_transfers()
         mock_delay2.assert_called()

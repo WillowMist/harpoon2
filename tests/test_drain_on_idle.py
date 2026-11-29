@@ -26,6 +26,7 @@ fail-open case); they never talk to a real broker.
 import logging
 
 import pytest
+from django.conf import settings
 from django.db import connection
 from django.utils import timezone
 from unittest.mock import Mock
@@ -38,6 +39,16 @@ from itemqueue.tasks import (
     _recover_one_item,
     check_downloaders,
 )
+
+
+def _max_concurrent_transfers():
+    """The configured transfer cap, read from settings.
+
+    The threshold is operator-tunable (MAX_CONCURRENT_TRANSFERS), so the
+    tests must derive "at the threshold" from the setting rather than
+    hard-coding a number that goes stale the moment the cap is changed.
+    """
+    return getattr(settings, 'MAX_CONCURRENT_TRANSFERS', 2)
 
 
 @pytest.fixture(autouse=True)
@@ -76,7 +87,7 @@ def _make_fake_downloader(completed_hash):
 
 @pytest.mark.django_db
 def test_check_downloaders_skips_when_at_threshold(db, monkeypatch):
-    """active == MAX_CONCURRENT_TRANSFERS (2): check_downloaders must NOT
+    """active == MAX_CONCURRENT_TRANSFERS: check_downloaders must NOT
     dispatch postprocess_item for the completed hash — the pool is saturated
     and the item waits for a slot."""
     some_hash = 'C' * 40
@@ -87,7 +98,7 @@ def test_check_downloaders_skips_when_at_threshold(db, monkeypatch):
         'itemqueue.tasks.Downloader.objects.all',
         lambda: [_make_fake_downloader(some_hash)],
     )
-    monkeypatch.setattr('itemqueue.tasks._active_transfer_count', lambda: 2)
+    monkeypatch.setattr('itemqueue.tasks._active_transfer_count', _max_concurrent_transfers)
     delay = Mock()
     monkeypatch.setattr('itemqueue.tasks.postprocess_item.delay', delay)
 
@@ -98,7 +109,7 @@ def test_check_downloaders_skips_when_at_threshold(db, monkeypatch):
 
 @pytest.mark.django_db
 def test_check_downloaders_proceeds_when_below_threshold(db, monkeypatch):
-    """active (1) < MAX_CONCURRENT_TRANSFERS (2): check_downloaders MUST
+    """active < MAX_CONCURRENT_TRANSFERS: check_downloaders MUST
     dispatch postprocess_item for the completed hash."""
     some_hash = 'E' * 40
     downloader_row = Downloader.objects.create(name='fake', downloadertype='RTorrent')
@@ -108,7 +119,10 @@ def test_check_downloaders_proceeds_when_below_threshold(db, monkeypatch):
         'itemqueue.tasks.Downloader.objects.all',
         lambda: [_make_fake_downloader(some_hash)],
     )
-    monkeypatch.setattr('itemqueue.tasks._active_transfer_count', lambda: 1)
+    monkeypatch.setattr(
+        'itemqueue.tasks._active_transfer_count',
+        lambda: _max_concurrent_transfers() - 1,
+    )
     delay = Mock()
     monkeypatch.setattr('itemqueue.tasks.postprocess_item.delay', delay)
 
@@ -119,7 +133,7 @@ def test_check_downloaders_proceeds_when_below_threshold(db, monkeypatch):
 
 @pytest.mark.django_db
 def test_recover_skips_when_at_threshold(db, monkeypatch):
-    """active == MAX_CONCURRENT_TRANSFERS (2): _recover_one_item must defer
+    """active == MAX_CONCURRENT_TRANSFERS: _recover_one_item must defer
     recovery (return False) for a PostProcessing item with unfinished
     transfers, so check_stalled_transfers skips the transfer_files_async
     dispatch and the item is picked up on the next tick."""
@@ -132,7 +146,7 @@ def test_recover_skips_when_at_threshold(db, monkeypatch):
         status='pending',
     )
 
-    monkeypatch.setattr('itemqueue.tasks._active_transfer_count', lambda: 2)
+    monkeypatch.setattr('itemqueue.tasks._active_transfer_count', _max_concurrent_transfers)
 
     result = _recover_one_item(item, timezone.now())
 

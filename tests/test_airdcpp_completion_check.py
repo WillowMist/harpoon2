@@ -12,6 +12,7 @@ These tests mock the SFTP connection (itemqueue.tasks._sftp_connect_with_retry)
 and the drain gate; they never touch a real seedbox or broker.
 """
 import pytest
+from django.conf import settings
 from django.db import connection
 from django.utils import timezone
 from datetime import timedelta
@@ -20,6 +21,16 @@ from unittest.mock import Mock
 from entities.models import Downloader, Seedbox
 from itemqueue.models import Item, ItemHistory
 from itemqueue.tasks import check_airdcpp_completions
+
+
+def _max_concurrent_transfers():
+    """The configured transfer cap, read from settings.
+
+    The threshold is operator-tunable (MAX_CONCURRENT_TRANSFERS), so the
+    tests must derive "at the threshold" from the setting rather than
+    hard-coding a number that goes stale the moment the cap is changed.
+    """
+    return getattr(settings, 'MAX_CONCURRENT_TRANSFERS', 2)
 
 
 @pytest.fixture(autouse=True)
@@ -207,7 +218,7 @@ def test_drain_gate_defers_dispatch(db, monkeypatch):
     monkeypatch.setattr(
         'itemqueue.tasks._sftp_connect_with_retry', lambda seedbox: _FakeSSH(sftp)
     )
-    monkeypatch.setattr('itemqueue.tasks._active_transfer_count', lambda: 2)
+    monkeypatch.setattr('itemqueue.tasks._active_transfer_count', _max_concurrent_transfers)
     delay = Mock()
     monkeypatch.setattr('itemqueue.tasks.postprocess_item.delay', delay)
 

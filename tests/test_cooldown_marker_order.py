@@ -34,18 +34,18 @@ def test_cooldown_marker_written_before_delay():
 
     # Look at a wider window around the marker
     window = src[max(0, marker_idx - 400): marker_idx + 600]
-    assert "transfer_files_async.delay" in window, (
-        "transfer_files_async.delay() not found near the requeue marker"
+    assert "dispatch_transfer" in window, (
+        "dispatch_transfer() not found near the requeue marker"
     )
 
-    # The marker (.create) must come BEFORE .delay() in the source.
+    # The marker (.create) must come BEFORE the dispatch in the source.
     marker_pos = window.find("ItemHistory.objects.create")
-    delay_pos = window.find("transfer_files_async.delay")
+    delay_pos = window.find("dispatch_transfer")
     assert marker_pos != -1, "ItemHistory.objects.create not in window"
-    assert delay_pos != -1, "transfer_files_async.delay not in window"
+    assert delay_pos != -1, "dispatch_transfer not in window"
     assert marker_pos < delay_pos, (
         f"Cooldown marker (ItemHistory.objects.create) must be written BEFORE "
-        f"transfer_files_async.delay() to prevent the requeue race. "
+        f"dispatch_transfer() to prevent the requeue race. "
         f"Found marker at position {marker_pos} and delay at position {delay_pos} "
         f"in the Block B requeue block."
     )

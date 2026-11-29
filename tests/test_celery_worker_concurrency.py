@@ -1,9 +1,14 @@
 """Lock-in test for the celery worker --concurrency and --prefetch-multiplier.
 
-Phase 5 bounds the worker fork count to match the Postgres pool math
-(4 worker forks + 6 gunicorn + ~2 transient = 12 of 100 connections).
---concurrency=4 is the recommended value for a single-container host;
-the test allows 1..16 so the operator can dial up on a larger PG pool
+The worker fork count is bounded to match the Postgres pool math
+(8 worker forks + 6 gunicorn + ~2 transient = 16 of 100 connections).
+--concurrency=8 is the recommended value for a single-container host: it
+must be wider than MAX_CONCURRENT_TRANSFERS (6) or the extra transfers just
+sit in the queue, where a queued task's soft time-limit timer is already
+running and they die with SoftTimeLimitExceeded before they ever start.
+The 2 spare slots are what keeps the beat pipeline (poll / assign / check
+tasks, each every 20s) alive while transfers are running.
+The test allows 1..16 so the operator can dial up on a larger PG pool
 without a test failure. --prefetch-multiplier=1 matches
 harpoon2/celery.py worker_prefetch_multiplier=1.
 

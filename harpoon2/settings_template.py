@@ -181,7 +181,7 @@ PIPELINE_HARDENING_ENABLED = os.environ.get('PIPELINE_HARDENING_ENABLED', 'true'
 # dispatchers skip the tick and the item waits. Default 2 leaves 2 of the 4
 # --concurrency=4 slots for gunicorn + short-lived tasks. Set higher for more
 # throughput, lower for more UI headroom.
-MAX_CONCURRENT_TRANSFERS = int(os.environ.get('MAX_CONCURRENT_TRANSFERS', '2'))
+MAX_CONCURRENT_TRANSFERS = int(os.environ.get('MAX_CONCURRENT_TRANSFERS', '6'))
 
 # transfer_files_async task time limits. A transfer task holds a Celery worker
 # slot for its entire run; too-generous a limit would let the long-running
