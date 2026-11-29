@@ -39,8 +39,26 @@ Harpoon2 is a Django-based download manager that integrates with Sonarr/Radarr/W
 
 ### Testing in Container
 - Access the running harpoon2 container with: `ssh docker` (no credentials required)
-- Once inside: `docker exec harpoon2-app python manage.py shell` for Django shell
+- Once inside: `docker exec harpoon2 python manage.py shell` for Django shell (the container's app root is `/opt/harpoon2`, and `PYTHONPATH=.` is needed for ad-hoc scripts)
 - Use this for database queries, testing code changes, and debugging
+- **Never edit files under `/opt/harpoon2` in the container.** Celery forks per task, so a changed file takes effect on the next task without a restart — that is production code changing under the operator's feet. Work in the local repo; the operator deploys.
+
+### Running the Test Suite Locally
+- **The test suite runs on the dev machine, not in the container.** In the container, `pytest` is not installed and the Postgres test database produces ~26 spurious errors; locally it is clean and takes ~10 s.
+- A working venv exists at `/tmp/venv-h2` (Python 3.14, all of `requirements.txt` + `requirements-dev.txt`):
+  ```bash
+  cd /home/willow/development/harpoon2
+  /tmp/venv-h2/bin/python -m pytest -q --no-header -p no:cacheprovider
+  ```
+  Baseline as of 2026-11-29: **131 passed, 1 skipped**.
+- Two prerequisites on a fresh machine:
+  1. `harpoon2/settings.py` is a tracked **symlink** to `harpoon2/settings_template.py`. If it is missing, `git checkout harpoon2/settings.py` restores it. Do not edit it.
+  2. `settings_template.py`'s `LOGGING` file handler writes to `/var/log/harpoon2/django.log`. That directory must exist and be writable, or `django.setup()` raises `ValueError: Unable to configure handler 'file'`:
+     ```bash
+     sudo mkdir -p /var/log/harpoon2 && sudo chown -R "$(whoami)":"$(whoami)" /var/log/harpoon2
+     ```
+- Locally the settings fall back to SQLite (no `DB_PASSWORD` / `USE_POSTGRES` in the env) and pytest-django uses an **in-memory** SQLite test database, so no Postgres is needed.
+- If `/tmp/venv-h2` is gone, recreate it: `python3 -m venv /tmp/venv-h2 && /tmp/venv-h2/bin/pip install -r requirements.txt -r requirements-dev.txt` (skip `psycopg2-binary` if it fails to build — it is not needed for SQLite tests).
 
 ### Git Workflow
 - Commit often with clear messages
@@ -178,9 +196,9 @@ form's Bindery-only panel. Defaults are empty / sensible.
 - **Mylar3 downloader assignment**: was failing because Mylar3's API has no `/api/v3/queue`. Fixed by extracting the downloader from the log message prefix (`[AIRDCPP]`, `[SABNZBD]`, etc.) at Item creation time.
 - **`unrar` is in Debian's `non-free` repo** — python:3.12-slim only has `main`. Dockerfile adds `non-free` dynamically based on `VERSION_CODENAME`.
 
-## Current Debugging State (as of 2026-09-01)
+## Debugging History (2026-08-31 → 2026-09-01 incident — RESOLVED)
 
-**Net regression: before Phase 5 the system worked for everything except one stalled long-torrent. After Phase 5 + the 3 hot-fix patches, the UI is accessible again only because celery + gunicorn have been manually restarted with the worker pool emptied. Do not start celery back up without the dispatcher back-pressure fix from Phase 6.**
+This section is preserved as historical context. **The 2026-09-01 production incident was resolved at some point between then and 2026-10-07** — see "Current State" below for the verified live configuration. The structural analysis of the duplicate-work race is still relevant: Phase 6 plan 1 (per-hash Redis semaphore) has not yet been implemented in code.
 
 ### Phase 5 outcome (delivered 2026-08-31 / 2026-09-01)
 
@@ -216,36 +234,80 @@ Root cause: **`select_for_update(skip_locked=True)` in `transfer_files_async` is
 
 This is oracle's Hypothesis 2 from the 2026-09-01 incident report — confirmed in production after the three hot-fixes landed.
 
-### Known items in known states (as of 2026-09-01 ~02:50 UTC)
+### Known items in known states (as of 2026-09-01 ~02:50 UTC — ALL CLEARED as of 2026-10-07)
 
-- **Hash `44C87CC876D3326C62A1FCD438D5DB12D3C4EFC1`** (the long-running stalled torrent): status=Failed, 682 FileTransfer rows (~132 completed). Was the test case for the original recovery loop; now also the test case for the duplicate-work race.
-- **Four Sonarr items** (hashes start with `SABnzbd_nzo_`, `EB7C482969E8`, `BEB1140657FC`): reset to Grabbed via the queue UI after `c2323f4` landed; were the items that triggered the 2026-09-01 incident. None have transfers. Celery currently STOPPED — they will NOT attempt to transfer until the Redis queue is flushed and celery is restarted.
-- **Celery is currently STOPPED** (`supervisorctl stop celery-worker celery-beat`) — the operator manually stopped it to break the duplicate-dispatch cascade. UI is currently responsive because gunicorn has no DB connection competition.
-- **Gunicorn was manually restarted** after its workers timed out and died (`supervisorctl restart django` from the docker host). New master pid 692, workers spawned successfully.
-- **Redis queue contains 4 stale `transfer_files_async` tasks** (task ids `ba98d627-bc0c-461b-a532-22035f34d12b`, `70c57fb7-10f9-4ee5-8cdb-559b38dcb923`, `fd5f27ce-f884-4020-8d83-81cfd3b3b0a3`, `d11e5115-2b53-4760-8f3f-757296f9120f`) — all `redelivered=True`. `redis-cli` is not installed in the harpoon2 container, so the queue cannot be flushed from inside it. The harpoon2-redis container has it.
+- **Hash `44C87CC876D3326C62A1FCD438D5DB12D3C4EFC1`** (the long-running stalled torrent): status=Failed, 682 FileTransfer rows (~132 completed). Was the test case for the original recovery loop; now also the test case for the duplicate-work race. → **No longer in the database (2026-10-07).** Either completed, failed out, or was manually cleared.
+- **Four Sonarr items** (hashes start with `SABnzbd_nzo_`, `EB7C482969E8`, `BEB1140657FC`): reset to Grabbed via the queue UI after `c2323f4` landed; were the items that triggered the 2026-09-01 incident. None have transfers. → **No longer in the database (2026-10-07).** Processed normally after Celery was restarted.
+- **Celery was STOPPED** (`supervisorctl stop celery-worker celery-beat`) — the operator manually stopped it to break the duplicate-dispatch cascade. UI was responsive because gunicorn had no DB connection competition. → **Celery restarted at some point between 2026-09-01 and 2026-10-07.** Verified RUNNING 2026-10-07 (5h34m+ supervisor uptime; both `celery@…` worker and `celery@watchdog@…` nodes online, active/reserved/scheduled all empty).
+- **Gunicorn was manually restarted** after its workers timed out and died (`supervisorctl restart django` from the docker host). New master pid 692, workers spawned successfully. → Surviving; new pid 36 on 2026-10-07.
+- **Redis queue contained 4 stale `transfer_files_async` tasks** (task ids `ba98d627-bc0c-461b-a532-22035f34d12b`, `70c57fb7-10f9-4ee5-8cdb-559b38dcb923`, `fd5f27ce-f884-4020-8d83-81cfd3b3b0a3`, `d11e5115-2b53-4760-8f3f-757296f9120f`) — all `redelivered=True`. → **Queue is clean (2026-10-07):** `LLEN celery` = 0, `ZCARD unacked` = 0, `ZCARD unacked_index` = 0. Either consumed on restart, TTL'd out, or flushed manually.
 
-### Operational notes for the current container state
+### Current State (as of 2026-11-29) — verified live
+
+**Services:** all four supervisor processes RUNNING (django/gunicorn, celery-worker, celery-beat, celery-watchdog). Celery has 2 nodes online (`celery@<host>` worker + `celery@watchdog@<host>` watchdog).
+
+**Item state (n=468):** Completed=289, Failed=86, PostProcessing=81, Grabbed=12, Transferring=0.
+
+**Two items in a 65-minute restart loop (root cause + fix below):**
+- hash `BE5F7549B6FD5FCF647AB21E63BD0283441D6384` — one file of 37.8 GB
+- hash `3D880CEA5BD6F0D3552BB93D7CB37459B4B4EB2D` — one file of 84.6 GB (the other 10 files of 11 are complete)
+
+Both were observed holding the two `transfer_files_async` worker slots, with the rest of the beat pipeline starved behind them (queued `rtorrent` / `sabnzbd` / `check_downloader_failures` tasks dying with `SoftTimeLimitExceeded()` while waiting for a slot).
+
+**Celery log volume:** `/var/log/harpoon2/` had reached **514 MB** (11 rotations of a 52 MB `celery-worker.log`). The rotation keeps it bounded but it is worth watching — the churn was the restart loop, not normal traffic.
+
+### Large-file transfer restart loop (2026-11-29) — FIXED
+
+**Symptom:** two large transfers restarted forever, roughly every 65 minutes, making zero net progress.
+
+**Root causes (three, layered):**
+1. `transfer_files_async` was declared `@shared_task(time_limit=3600, soft_time_limit=3300)`. A 37.8 GB file needs ~78 min at observed speed; an 84.6 GB file needs many hours. The hard limit fired as `Process 'ForkPoolWorker-N' pid=N exited with 'signal 9 (SIGKILL)'` exactly 1 h after task start.
+2. paramiko 5.0.0's `SFTPClient.get()` opens the local file with `open(localpath, "wb")` — it **truncates** — and its internal `_transfer_with_callback()` always counts from 0. paramiko 5.0.0 exposes **no resume parameter anywhere in its API**. So every retry restarted the file from byte 0 and the partial was discarded.
+3. `transfer_files_async` STEP 1 deleted any local file whose size != remote size ("File size mismatch … Deleting and retransferring"), throwing away valid partial progress.
+
+**The 65-minute cycle:** task starts → SFTP pulls the giant file → `SoftTimeLimitExceeded` at 55 min → the copy loop's `except Exception` retried → `get()` truncated the ~2 GB already downloaded → restart from zero → the **hard** `task_time_limit` SIGKILLed the worker at 60 min → the FileTransfer row's `modified` froze → 5 min later `check_stalled_transfers` Phase A marked it `failed` → Phase B deleted the row and re-dispatched → the new task's size-mismatch check deleted the partial again. Repeat forever.
+
+**The fix:**
+- `dplibs/sftp.py` → `download_resumable(sftp, remote, local, callback=None, resume_from=0)`. Mirrors paramiko's own copy loop but seeks the remote handle and appends to the local file. **The ordering matters:** `reader.seek(resume_from)` must come BEFORE `reader.prefetch(remote_size)` — paramiko's `SFTPFile.prefetch()` builds its read chunks from `self._realpos`, and seeking an already-prefetched file desyncs the prefetch buffer. The callback reports **cumulative** bytes from the start of the file (including the resumed prefix) so DB progress is meaningful across attempts. Verified byte-for-byte against the live seedbox (sha256 of the resumed tail matched the remote exactly).
+- `classify_local_file(local_path, remote_size)` → `complete` / `partial` / `oversized` / `missing`, driving STEP 1: complete → skip the download; partial → **keep** the file and resume it; oversized → delete and re-download; missing → fresh.
+- STEP 2 computes the resume offset from the actual on-disk size at each attempt, so a partial left by a killed worker is continued rather than restarted.
+- `SoftTimeLimitExceeded` / `TimeLimitExceeded` are re-raised **before** the generic `except Exception`, so they do not count as copy failures and do not burn one of the 3 retries. The partial and the `transferring` row are left in place for the recovery loop to resume.
+- `dispatch_transfer(item_hash, countdown=None)` replaces every `transfer_files_async.delay(...)` / `.apply_async(...)` call site, applying size-derived task time limits.
+- `stall_threshold_for(file_size)` gives files ≥ 5 GiB a 15-minute stall window instead of 5, so a slow-but-alive multi-GB pull is not declared stalled.
+
+**New settings** (`harpoon2/settings_template.py`, all env-overridable):
+
+| Key | Default | Purpose |
+|---|---|---|
+| `TRANSFER_TASK_SOFT_TIME_LIMIT` | `7200` (2 h) | Base soft limit for the transfer task |
+| `TRANSFER_TASK_TIME_LIMIT` | `7800` (2 h 10 m) | Base hard limit |
+| `TRANSFER_ASSUMED_BYTES_PER_SECOND` | `4194304` (4 MiB/s) | Floor throughput used to scale the soft limit for big items |
+| `TRANSFER_MAX_TASK_TIME_LIMIT` | `21600` (6 h) | Ceiling for the derived limit |
+| `STALL_LARGE_FILE_BYTES` | `5368709120` (5 GiB) | Size at which the longer stall window applies |
+| `STALL_THRESHOLD_LARGE_FILE_SECONDS` | `900` (15 min) | The longer stall window |
+
+**Why the limits are deliberately moderate:** a transfer task holds one of the pool's worker slots for its whole run, and a long-held slot starves the beat pipeline (poll / assign / check tasks, each every 20 s). Resume makes being cut *cheap* — the partial survives — so the limit only needs to comfortably cover a normal transfer, not the slowest possible one. Everything in this operator's library except two files is ≤ 141 MB and finishes in seconds.
+
+**Worker pool widened:** `MAX_CONCURRENT_TRANSFERS` 2 → 6 and `supervisord.conf` `--concurrency` 4 → 8. The pool must be wider than the transfer cap or the extra transfers just sit in the queue — and a queued task's soft time-limit timer is already running, so they die with `SoftTimeLimitExceeded()` before they ever start. The 2 spare slots are what keep the beat pipeline alive while transfers run. Postgres math: 8 forks + 6 gunicorn + ~2 transient = 16 of 100 connections.
+
+**Phase 6 status:**
+- Plan 1 (per-hash Redis `INCR` semaphore) — **DONE.** Commit `8e4514d` (`feat(06-01): per-hash Redis semaphore in transfer_files_async`). `_get_redis_client()` + `transfer_lock:{item_hash}` INCR/DECR with a 300s TTL; fails open when Redis is down.
+- Plan 2 (drain-on-idle dispatch gates) — **DONE.** Commits `59c11b0` (`feat(06-02): drain-on-idle dispatch gates in check_downloaders and _recover_one_item`) and `f756651` (`test(06-02): pin drain-on-idle dispatch behavior`). `_active_transfer_count()` in `itemqueue/tasks.py` caches the celery inspect result for 5s and gates dispatch when count >= `MAX_CONCURRENT_TRANSFERS`.
+- Plans 3–5 — not started.
+
+**Correction (2026-10-07 entry was wrong):** an earlier revision of this file claimed plan 1 was "NOT in code". It is in code and has been since `8e4514d`. Both plan 1 and plan 2 shipped before the live state was verified on 2026-10-07.
+
+### Operational notes (current)
 
 - Container name is `harpoon2` (NOT `harpoon2-app` — older AGENTS.md references were stale).
 - Postgres container is `harpoon2-postgres`. Redis container is `harpoon2-redis`.
 - Access from this dev machine: `ssh docker` (no credentials required), then `docker exec harpoon2 ...`.
-- `supervisord.conf` runs gunicorn with `--workers 3 --threads 2 --timeout 60` (from earlier commit `21cf0c1`). Workers died once already (2026-09-01) under DB starvation; `--timeout 60` killed them; new master spawned workers successfully after restart.
-- Celery worker command is `celery -A harpoon2 worker -l debug --max-tasks-per-child=10`.
+- `supervisord.conf` runs gunicorn with `--workers 3 --threads 2 --timeout 60` (from earlier commit `21cf0c1`).
+- Celery worker command is `celery -A harpoon2 worker -l debug --concurrency=8 --prefetch-multiplier=1 --max-tasks-per-child=10`.
 - Postgres `max_connections = 100`, `CONN_MAX_AGE = 60s` (in `harpoon2/settings_template.py`).
-- **Do not restart celery until the dispatcher back-pressure fix from Phase 6 is in place.** The 4 stale Redis tasks will re-fire on restart and re-saturate the worker pool.
+- `redis-cli` is in the `harpoon2-redis` container (NOT the `harpoon2` app container) — use `docker exec harpoon2-redis redis-cli …` for queue inspection/flush.
+- **The "do not restart celery" warning from 2026-09-01 is no longer in effect.** Celery is already running, the queue is clean, and the 4 stale task ids are gone. Both Phase 6 plan 1 (per-hash semaphore) and plan 2 (drain-on-idle) are in code.
 
-### If asked "why does the UI keep dying / why is the recovery looping", answer:
+### If asked "why is the recovery looping" / "what's the duplicate-work race", answer:
 
-> The recovery loop is a structural problem with multiple layers. Phase 5 closed three layers (data-layer races, retry storms, legacy recovery-block interleaving) and the three hot-fix patches closed two more (`check_downloaders` duplicate dispatch + `cancel_postprocessing` state-clear). What remains is the **dispatcher back-pressure layer**: multiple dispatch paths can each queue `transfer_files_async` for the same item hash within the same second, and the `select_for_update` lock doesn't prevent duplicate *work*, only duplicate *rows*. Phase 6 must close this with a per-hash Redis counter or a `try_acquire` semaphore, plus drain-on-idle for the celery beat scheduler so `check_downloaders` and `check_stalled_transfers` pause when the worker pool is saturated. **Do not chase symptoms with another hot-patch.**
-
-### Phase 6: Dispatch Back-Pressure (planned — DO NOT START WITHOUT A PLAN)
-
-Scope of Phase 6 (sequence-dependent, with rollback at each step):
-
-1. **Per-hash transfer semaphore** — Redis `INCR` on `transfer_lock:{item_hash}` after the `select_for_update` lock; if counter > 1, the task exits cleanly. 5-minute TTL on the key. Single-line atomic guard, no schema change. Closes the duplicate-work race immediately.
-2. **Drain-on-idle for celery beat** — `check_downloaders` and `check_stalled_transfers` check `celery inspect active` (or `redis LLEN celery`) before dispatching; pause if active count >= concurrency threshold. Prevents re-dispatch into a saturated pool.
-3. **Single source of truth for "is this item being worked on"** — `Item.transfer_in_flight` boolean column (or a Redis `SETNX item:{hash}:working EX 7200`) replaces the implicit "status == PostProcessing" check. `postprocess_item`, `check_downloaders`, `check_stalled_transfers`, and `transfer_files_async` all read this one signal instead of inferring from status.
-4. **Tenant quota for `transfer_files_async`** — cap concurrent tasks per `(downloader_id, item_size_bucket)` to prevent one large file from holding 4 worker slots. If item size > 50GB, dispatch with `--soft-time-limit=3600` and dedicated queue.
-5. **Redis flush in recovery script** — `bin/recover.sh` that wraps `docker exec harpoon2-redis redis-cli FLUSHDB` + `supervisorctl restart celery-worker celery-beat` + a post-restart sanity check (active count <= concurrency).
-
-The four items currently in `Grabbed` should NOT be touched until plan 1 is in place. Once plan 1 is in: flush Redis, restart celery, the items will pick up one-at-a-time with no duplicate-dispatch.
+> Two different loops have bitten this project — establish which one before patching. The **2026-09-01** one was duplicate *work*: multiple dispatch paths could each queue `transfer_files_async` for the same item hash within the same second, and the `select_for_update(skip_locked=True)` row lock in `transfer_files_async` (Phase 5-04) only protected against duplicate *rows* (FileTransfer uniqueness), not duplicate *work* — the lock is released as soon as the `with transaction.atomic()` block exits. Phase 5 closed three layers, the three hot-fix patches closed two more, and Phase 6 plan 1 (per-hash Redis semaphore) + plan 2 (drain-on-idle) closed the rest. The **2026-11-29** one was a *large-file* loop: the task's 1 h time limit killed multi-GB transfers, paramiko 5.0.0 cannot resume (its `get()` truncates and there is no resume parameter in the API), and the size-mismatch check deleted the partial — so the transfer restarted from zero every 65 minutes. That is fixed by `dplibs/sftp.download_resumable` plus the skip/resume/redownload classification. **Do not chase symptoms with another hot-patch.**
