@@ -195,6 +195,14 @@ form's Bindery-only panel. Defaults are empty / sensible.
 - **Single-file handling was scoped to AirDC++ only** for a long time — generalized to all downloaders. Per-downloader `get_download_info()` should still return `files_to_copy` for single-file items, but the destination code no longer needs to know it's AirDC++.
 - **Mylar3 downloader assignment**: was failing because Mylar3's API has no `/api/v3/queue`. Fixed by extracting the downloader from the log message prefix (`[AIRDCPP]`, `[SABNZBD]`, etc.) at Item creation time.
 - **`unrar` is in Debian's `non-free` repo** — python:3.12-slim only has `main`. Dockerfile adds `non-free` dynamically based on `VERSION_CODENAME`.
+- **Floating version ranges in `requirements.txt` can produce an image where celery cannot start at all.** The Dockerfile does `pip install -r requirements.txt` at build time, so a rebuild silently picks up newer releases. On 2026-11-29 a rebuild pulled in `celery 5.7.0` / `kombu 5.7.0`, whose Redis transport hard-requires `redis-py >= 6.1.0`:
+  ```
+  kombu.exceptions.VersionMismatch: Redis transport requires redis-py versions 6.1.0 or later. You have 5.3.1
+  ```
+  while `requirements.txt` still pinned `redis>=5.0,<6.0`. The two ranges were mutually unsatisfiable. **The symptom is nasty and silent:** every celery process (worker, beat, watchdog) exits with status 1 *immediately*, printing only the banner and task list with **no traceback and no error message** — the exception is raised inside kombu's transport setup, below celery's logging. The web UI keeps working (gunicorn doesn't need the broker), so it looks like "just celery is down".
+  - Diagnosis order that found it: `supervisorctl status` → run the worker command by hand → separate stdout/stderr → grep for ERROR/CRITICAL (nothing) → `python -c "from celery import Celery; Celery('t', broker=...).worker_main([...])"` with a **minimal** app, which reproduced the real traceback instantly.
+  - Fix: `redis>=6.1.0,<7.0` and `kombu>=5.4,<6.0` (bounded), with a comment recording the coupling. redis-py 6.x is API-compatible with this codebase's usage (`Redis.from_url`, `RedisError`, `incr`/`decr`/`expire`).
+  - **Lesson:** when a dependency has a hard coupling to another, pin the *pair* together and comment the coupling. A range that is individually reasonable can still be jointly unsatisfiable.
 
 ## Debugging History (2026-08-31 → 2026-09-01 incident — RESOLVED)
 
