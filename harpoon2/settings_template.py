@@ -183,6 +183,24 @@ PIPELINE_HARDENING_ENABLED = os.environ.get('PIPELINE_HARDENING_ENABLED', 'true'
 # throughput, lower for more UI headroom.
 MAX_CONCURRENT_TRANSFERS = int(os.environ.get('MAX_CONCURRENT_TRANSFERS', '2'))
 
+# transfer_files_async task time limits. A transfer task holds a Celery worker
+# slot for its entire run; too-generous a limit would let the long-running
+# giants sit in the worker slots and starve the beat pipeline (poll / assign /
+# check tasks) until they die with SoftTimeLimitExceeded in the queue. Resume
+# makes being cut CHEAP, so the limit is deliberately MODERATE — normal items
+# finish in seconds and only a genuinely multi-GB payload needs the scaled-up
+# derived limit below. This is intentional, not an oversight.
+TRANSFER_TASK_SOFT_TIME_LIMIT = int(os.environ.get('TRANSFER_TASK_SOFT_TIME_LIMIT', '7200'))    # 2h
+TRANSFER_TASK_TIME_LIMIT = int(os.environ.get('TRANSFER_TASK_TIME_LIMIT', '7800'))              # 2h10m
+# Assumed floor throughput (bytes/sec) used to scale the soft limit for large items.
+TRANSFER_ASSUMED_BYTES_PER_SECOND = int(os.environ.get('TRANSFER_ASSUMED_BYTES_PER_SECOND', str(4 * 1024 * 1024)))
+# Ceiling for the derived limit (6h). A multi-GB payload derives a longer limit
+# up to this ceiling, but never longer — the worker slot is too precious.
+TRANSFER_MAX_TASK_TIME_LIMIT = int(os.environ.get('TRANSFER_MAX_TASK_TIME_LIMIT', '21600'))
+# Stall detection: files at or above this size get the longer threshold.
+STALL_LARGE_FILE_BYTES = int(os.environ.get('STALL_LARGE_FILE_BYTES', str(5 * 1024 * 1024 * 1024)))
+STALL_THRESHOLD_LARGE_FILE_SECONDS = int(os.environ.get('STALL_THRESHOLD_LARGE_FILE_SECONDS', '900'))
+
 # Internationalization
 # https://docs.djangoproject.com/en/3.1/topics/i18n/
 

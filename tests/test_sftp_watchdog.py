@@ -7,7 +7,7 @@ large 30-40GB files can run as long as they're actively progressing.
 """
 import threading
 import time
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -50,18 +50,18 @@ class TestSftpGetWithTimeout:
     """Stall-detection watchdog for sftp.get() — fires on no-progress."""
 
     def test_returns_normally_when_get_finishes_with_progress(self):
-        """An sftp.get() that completes AND reports progress returns normally."""
+        """A download that completes AND reports progress returns normally."""
         sftp = MagicMock()
         progress_state = {'done': False}
 
-        def fake_get(remote, local, callback=None):
+        def fake_download(sftp_obj, remote, local, callback=None, resume_from=0):
             # Emit one progress callback then return.
             callback(100, 1_000_000)
             progress_state['done'] = True
 
-        sftp.get = fake_get
         callback = MagicMock()
-        _sftp_get_with_timeout(sftp, '/remote', '/local', callback, stall_timeout=2)
+        with patch('itemqueue.tasks.download_resumable', fake_download):
+            _sftp_get_with_timeout(sftp, '/remote', '/local', callback, stall_timeout=2)
         assert progress_state['done']
         sftp.close.assert_not_called()
         callback.assert_called_once()
@@ -69,9 +69,10 @@ class TestSftpGetWithTimeout:
     def test_propagates_exception_from_inside_get(self):
         """Real SFTP errors (socket.error, IOError) must propagate, not be swallowed."""
         sftp = MagicMock()
-        sftp.get = MagicMock(side_effect=IOError('seedbox connection reset'))
-        with pytest.raises(IOError, match='seedbox connection reset'):
-            _sftp_get_with_timeout(sftp, '/remote', '/local', MagicMock(), stall_timeout=2)
+        with patch('itemqueue.tasks.download_resumable',
+                   side_effect=IOError('seedbox connection reset')):
+            with pytest.raises(IOError, match='seedbox connection reset'):
+                _sftp_get_with_timeout(sftp, '/remote', '/local', MagicMock(), stall_timeout=2)
 
     def test_raises_stall_timeout_when_get_hangs_without_progress(self):
         """The headline behavior: a hanging sftp.get() with NO progress raises SFTPStallTimeout."""
@@ -83,13 +84,13 @@ class TestSftpGetWithTimeout:
             time.sleep(5)
             return None
 
-        sftp.get = hang
         # stall_timeout=0.5s. The watchdog polls every 1s but the FIRST
         # poll at t=1 already has elapsed_stall=1.0s > 0.5s, so it fires
         # immediately on the first cycle.
         t0 = time.monotonic()
-        with pytest.raises(SFTPStallTimeout, match='stalled'):
-            _sftp_get_with_timeout(sftp, '/remote', '/local', MagicMock(), stall_timeout=0.5)
+        with patch('itemqueue.tasks.download_resumable', hang):
+            with pytest.raises(SFTPStallTimeout, match='stalled'):
+                _sftp_get_with_timeout(sftp, '/remote', '/local', MagicMock(), stall_timeout=0.5)
         elapsed = time.monotonic() - t0
         # Should fire within ~1s (one poll cycle), not 5s.
         assert elapsed < 3.0, f'watchdog took {elapsed:.2f}s — should be ~1s'
@@ -101,9 +102,9 @@ class TestSftpGetWithTimeout:
         def hang(*args, **kwargs):
             time.sleep(5)
 
-        sftp.get = hang
-        with pytest.raises(SFTPStallTimeout):
-            _sftp_get_with_timeout(sftp, '/remote', '/local', MagicMock(), stall_timeout=0.3)
+        with patch('itemqueue.tasks.download_resumable', hang):
+            with pytest.raises(SFTPStallTimeout):
+                _sftp_get_with_timeout(sftp, '/remote', '/local', MagicMock(), stall_timeout=0.3)
         sftp.close.assert_called_once()
 
     def test_stall_timeout_swallows_sftp_close_errors(self):
@@ -113,10 +114,10 @@ class TestSftpGetWithTimeout:
         def hang(*args, **kwargs):
             time.sleep(5)
 
-        sftp.get = hang
         sftp.close.side_effect = OSError('channel already closed')
-        with pytest.raises(SFTPStallTimeout):
-            _sftp_get_with_timeout(sftp, '/remote', '/local', MagicMock(), stall_timeout=0.3)
+        with patch('itemqueue.tasks.download_resumable', hang):
+            with pytest.raises(SFTPStallTimeout):
+                _sftp_get_with_timeout(sftp, '/remote', '/local', MagicMock(), stall_timeout=0.3)
         # close was attempted (and swallowed)
         sftp.close.assert_called_once()
 
@@ -127,14 +128,14 @@ class TestSftpGetWithTimeout:
         sftp = MagicMock()
         captured = {}
 
-        def hang(remote, local, callback=None, **kwargs):
+        def hang(sftp_obj, remote, local, callback=None, resume_from=0, **kwargs):
             captured['cb'] = callback
             time.sleep(5)
 
-        sftp.get = hang
         inner = MagicMock()
-        with pytest.raises(SFTPStallTimeout):
-            _sftp_get_with_timeout(sftp, '/remote', '/local', inner, stall_timeout=0.3)
+        with patch('itemqueue.tasks.download_resumable', hang):
+            with pytest.raises(SFTPStallTimeout):
+                _sftp_get_with_timeout(sftp, '/remote', '/local', inner, stall_timeout=0.3)
         # Now invoke the captured callback — it should short-circuit
         captured['cb'](100, 1000)
         inner.assert_not_called()

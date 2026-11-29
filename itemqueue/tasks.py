@@ -1,4 +1,5 @@
 from celery import shared_task
+from celery.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded
 from django.conf import settings
 from itemqueue.models import Item, ItemHistory, FileTransfer
 from entities.models import Downloader
@@ -18,6 +19,7 @@ import glob
 import re
 from dplibs.filesystem import safe_rename
 from dplibs.retry import _sftp_connect_with_retry
+from dplibs.sftp import download_resumable
 
 
 def _get_redis_client():
@@ -120,6 +122,94 @@ RECOVERY_COOLDOWN_SECONDS = 60
 RETRY_CAP_ATTEMPTS = 3
 
 
+def classify_local_file(local_path, remote_size):
+    """Classify the on-disk state of a file relative to its remote size.
+
+    Returns a (state, local_size) tuple where state is one of:
+      'complete'  - the local file exists and local_size == remote_size
+      'partial'   - the local file exists and 0 < local_size < remote_size
+      'oversized' - the local file exists and local_size > remote_size
+      'missing'   - the local file does not exist
+    local_size is None when the file is missing.
+    """
+    if not os.path.exists(local_path):
+        return ('missing', None)
+    try:
+        local_size = os.path.getsize(local_path)
+    except OSError:
+        return ('missing', None)
+    if local_size == remote_size:
+        return ('complete', local_size)
+    if local_size > remote_size:
+        return ('oversized', local_size)
+    if 0 < local_size < remote_size:
+        return ('partial', local_size)
+    # local_size == 0 (empty file): nothing worth resuming.
+    return ('missing', None)
+
+
+def stall_threshold_for(file_size):
+    """Return the stall cutoff datetime appropriate for a file of the given size.
+
+    Large files get a longer window: a slow-but-alive multi-GB transfer must
+    not be declared stalled while it is still making progress.
+    """
+    large_bytes = getattr(settings, 'STALL_LARGE_FILE_BYTES', 5 * 1024 * 1024 * 1024)
+    if file_size and file_size >= large_bytes:
+        window = getattr(settings, 'STALL_THRESHOLD_LARGE_FILE_SECONDS', 900)
+    else:
+        window = STALL_THRESHOLD_SECONDS
+    return timezone.now() - timedelta(seconds=window)
+
+
+def transfer_time_limits(item):
+    """Return (soft_time_limit, time_limit) for a transfer task.
+
+    Scales the soft limit with the item's total transfer size so a multi-GB
+    payload is not killed mid-flight, clamped to [base, ceiling].
+    """
+    base_soft = getattr(settings, 'TRANSFER_TASK_SOFT_TIME_LIMIT', 7200)
+    assumed_bps = getattr(settings, 'TRANSFER_ASSUMED_BYTES_PER_SECOND', 4 * 1024 * 1024)
+    max_limit = getattr(settings, 'TRANSFER_MAX_TASK_TIME_LIMIT', 21600)
+
+    total = 0
+    try:
+        total = sum(
+            FileTransfer.objects.filter(item=item).values_list('file_size', flat=True)
+        )
+    except Exception:
+        total = 0
+    if not total:
+        total = item.size or 0
+
+    if total and assumed_bps:
+        needed = total / assumed_bps
+    else:
+        needed = 0
+
+    soft = int(needed * 1.5) + 900
+    soft = max(soft, base_soft)
+    soft = min(soft, max_limit)
+    hard = min(soft + 600, max_limit + 600)
+    return (soft, hard)
+
+
+def dispatch_transfer(item_hash, countdown=None):
+    """Queue transfer_files_async with size-derived time limits."""
+    item = Item.objects.filter(hash__iexact=item_hash).first()
+    if item is None:
+        soft = getattr(settings, 'TRANSFER_TASK_SOFT_TIME_LIMIT', 7200)
+        hard = getattr(settings, 'TRANSFER_TASK_TIME_LIMIT', 7800)
+    else:
+        soft, hard = transfer_time_limits(item)
+    return transfer_files_async.apply_async(
+        args=[item_hash],
+        soft_time_limit=soft,
+        time_limit=hard,
+        countdown=countdown,
+    )
+
+
 class SFTPStallTimeout(Exception):
     """Raised when sftp.get() shows no progress for SFTP_STALL_TIMEOUT_SECONDS.
 
@@ -149,8 +239,8 @@ def _stoppable_progress_callback(inner_callback, stop_event):
     return wrapped
 
 
-def _sftp_get_with_timeout(sftp, remote, local, callback, stall_timeout, max_total=None):
-    """Run sftp.get() with a STALL (no-progress) timeout and an optional max-total cap.
+def _sftp_get_with_timeout(sftp, remote, local, callback, stall_timeout, max_total=None, resume_from=0):
+    """Run the resumable download with a STALL (no-progress) timeout and an optional max-total cap.
 
     The transfer itself runs as long as it's making progress. Only when
     `stall_timeout` seconds pass WITHOUT any progress being reported does
@@ -185,7 +275,11 @@ def _sftp_get_with_timeout(sftp, remote, local, callback, stall_timeout, max_tot
 
     def _runner():
         try:
-            sftp.get(remote, local, callback=_stoppable_progress_callback(_progress_wrapper, stop_event))
+            download_resumable(
+                sftp, remote, local,
+                callback=_stoppable_progress_callback(_progress_wrapper, stop_event),
+                resume_from=resume_from,
+            )
         except Exception as e:
             # Expected if we close the channel mid-call. Don't propagate —
             # the watcher loop below decides whether we report success or
@@ -511,7 +605,10 @@ def process_zip_archives(directory, item):
     return True, success_msg
 
 
-@shared_task(time_limit=3600, soft_time_limit=3300)
+@shared_task(
+    time_limit=getattr(settings, 'TRANSFER_TASK_TIME_LIMIT', 7800),
+    soft_time_limit=getattr(settings, 'TRANSFER_TASK_SOFT_TIME_LIMIT', 7200),
+)
 def transfer_files_async(item_hash):
     """Async task to transfer files from seedbox to local storage.
     
@@ -959,77 +1056,123 @@ def transfer_files_async(item_hash):
                     logger.warning(f"Cannot stat {remote_file_path}: {e}")
                     continue
                 
+                # Classify the on-disk state of this file relative to its remote
+                # size. Drives the per-file decision below (skip / resume / fresh).
+                state, local_size = classify_local_file(local_path, file_size)
+
                 # Deduplicate: check for existing transfers for this item+filename
                 existing_transfer = FileTransfer.objects.filter(
                     item=item,
                     filename=relative_path
                 ).first()
-                
+
                 if existing_transfer:
-                    if existing_transfer.status == 'completed' and existing_transfer.file_size == file_size:
-                        # Already transferred successfully - reuse the record
-                        logger.info(f"Reusing existing completed transfer for {relative_path}")
+                    if existing_transfer.status == 'completed':
+                        if state == 'complete':
+                            # Already transferred successfully - reuse the record
+                            logger.info(f"Reusing existing completed transfer for {relative_path}")
+                            transfer_records[(remote_file_path, relative_path)] = existing_transfer
+                            continue
+                        # Completed row but the local file is partial/oversized/
+                        # missing: the row lies about disk state. Drop it and redo
+                        # the file from its on-disk state below.
+                        logger.warning(
+                            f"[transfer_files_async] Completed transfer record for "
+                            f"{relative_path} has state={state} (not complete); "
+                            f"deleting and redoing"
+                        )
+                        existing_transfer.delete()
+                        existing_transfer = None
+                    elif existing_transfer.status in ('pending', 'transferring'):
+                        # Skip only when genuinely in flight (see in_flight below).
+                        in_flight = (
+                            existing_transfer.status == 'transferring'
+                            and existing_transfer.modified
+                            > stall_threshold_for(existing_transfer.file_size or file_size)
+                        )
+                        if in_flight:
+                            logger.debug(
+                                f"Leaving in-flight transfer for {relative_path} "
+                                f"(status={existing_transfer.status}); not touching"
+                            )
+                            continue
+                        if state == 'complete':
+                            # File fully on disk but the row still says
+                            # pending/transferring: mark it completed so STEP 2
+                            # skips it rather than re-downloading.
+                            existing_transfer.status = 'completed'
+                            existing_transfer.bytes_transferred = file_size
+                            existing_transfer.save()
+                            transfer_records[(remote_file_path, relative_path)] = existing_transfer
+                            continue
+                        # Not in flight and not complete on disk: keep the row and
+                        # let STEP 2 (re)start or resume from the on-disk state.
+                        logger.info(
+                            f"[transfer_files_async] Resuming {existing_transfer.status} "
+                            f"transfer for {relative_path} (offset={local_size or 0})"
+                        )
                         transfer_records[(remote_file_path, relative_path)] = existing_transfer
                         continue
-                    elif existing_transfer.status in ('pending', 'transferring'):
-                        # Mid-flight from a prior run - leave alone. Deleting an
-                        # in-progress transfer would lose bytes already copied and
-                        # confuse the dashboard. The next call (or
-                        # check_stalled_transfers recovery) will pick it up once it
-                        # finishes or stalls out.
-                        logger.debug(
-                            f"Leaving in-flight transfer for {relative_path} "
-                            f"(status={existing_transfer.status}); not touching"
-                        )
-                        continue
                     else:
-                        # Stale terminal-but-not-completed record (failed, or
-                        # completed-with-wrong-size from a local edit). Clean it
+                        # Stale terminal-but-not-completed record (failed). Clean it
                         # up so the per-file logic below creates a fresh record.
                         logger.info(f"Removing stale {existing_transfer.status} transfer record for {relative_path}")
                         existing_transfer.delete()
-                
-                # Check if file exists locally and verify file size
-                if os.path.exists(local_path):
-                    local_size = os.path.getsize(local_path)
-                    if local_size == file_size:
-                        # File exists and has correct size - skip it, but make sure
-                        # a completed FileTransfer record exists so manager
-                        # post-processing (e.g. Bindery) can locate the staged file
-                        # even when this run didn't transfer anything.
-                        logger.info(f"Skipped (complete): {local_path} ({local_size / (1024*1024):.1f}MB)")
-                        skipped_count += 1
-                        if (remote_file_path, relative_path) not in transfer_records:
-                            try:
-                                # get_or_create is atomic at the row level — prevents
-                                # the check-then-create race that left 2,037 duplicate
-                                # rows in the user's 120 GB torrent (sum(file_size)
-                                # showed 480 GB). If a concurrent transfer_files_async
-                                # task already created this row, we get the existing
-                                # one back instead of creating a duplicate.
-                                transfer, created = FileTransfer.objects.get_or_create(
-                                    item=item,
-                                    filename=relative_path,
-                                    defaults={
-                                        'remote_path': remote_file_path,
-                                        'local_path': local_path,
-                                        'file_size': file_size,
-                                        'status': 'completed',
-                                    }
-                                )
-                                transfer_records[(remote_file_path, relative_path)] = transfer
-                            except Exception as e:
-                                logger.error(f"Failed to create completed FileTransfer record for {relative_path}: {e}")
+                        existing_transfer = None
+
+                # No usable existing row from here down — decide from on-disk state.
+                if state == 'oversized':
+                    # Local file larger than remote - delete and retransfer.
+                    logger.warning(
+                        f"[transfer_files_async] Local file larger than remote for "
+                        f"{local_path}: local={local_size}, remote={file_size}. "
+                        f"Deleting and retransferring."
+                    )
+                    try:
+                        os.remove(local_path)
+                    except Exception as e:
+                        logger.error(f"Failed to delete oversized file {local_path}: {e}")
                         continue
-                    else:
-                        # File exists but size mismatch - delete and retransfer
-                        logger.warning(f"File size mismatch for {local_path}: local={local_size}, remote={file_size}. Deleting and retransferring.")
+                    state, local_size = 'missing', None
+
+                if state == 'complete':
+                    # File exists and has correct size - skip it, but make sure
+                    # a completed FileTransfer record exists so manager
+                    # post-processing (e.g. Bindery) can locate the staged file
+                    # even when this run didn't transfer anything.
+                    logger.info(f"Skipped (complete): {local_path} ({local_size / (1024*1024):.1f}MB)")
+                    skipped_count += 1
+                    if (remote_file_path, relative_path) not in transfer_records:
                         try:
-                            os.remove(local_path)
+                            # get_or_create is atomic at the row level — prevents
+                            # the check-then-create race that left 2,037 duplicate
+                            # rows in the user's 120 GB torrent (sum(file_size)
+                            # showed 480 GB). If a concurrent transfer_files_async
+                            # task already created this row, we get the existing
+                            # one back instead of creating a duplicate.
+                            transfer, created = FileTransfer.objects.get_or_create(
+                                item=item,
+                                filename=relative_path,
+                                defaults={
+                                    'remote_path': remote_file_path,
+                                    'local_path': local_path,
+                                    'file_size': file_size,
+                                    'status': 'completed',
+                                }
+                            )
+                            transfer_records[(remote_file_path, relative_path)] = transfer
                         except Exception as e:
-                            logger.error(f"Failed to delete incomplete file {local_path}: {e}")
-                            continue
-                
+                            logger.error(f"Failed to create completed FileTransfer record for {relative_path}: {e}")
+                    continue
+
+                # state is 'partial' or 'missing': STEP 2 transfers the file,
+                # resuming from the on-disk offset when it is partial.
+                if state == 'partial':
+                    logger.info(
+                        f"[transfer_files_async] Keeping partial file for "
+                        f"{relative_path} (offset={local_size}) for resume"
+                    )
+
                 # Create FileTransfer record with 'pending' status.
                 # Use get_or_create for atomic check-then-create — prevents the
                 # duplicate-row race when multiple transfer_files_async tasks
@@ -1071,7 +1214,17 @@ def transfer_files_async(item_hash):
             for (remote_file_path, filename), transfer in transfer_records.items():
                 local_path = transfer.local_path
                 file_size = transfer.file_size
-                
+
+                # Skip rows already completed AND complete on disk. STEP 1 may
+                # have marked a file complete (created a 'completed' row) without
+                # re-downloading it; without this guard STEP 2 would re-download
+                # it — the old "Skipped (complete)" log line lied.
+                if transfer.status == 'completed':
+                    state, _ = classify_local_file(local_path, file_size)
+                    if state == 'complete':
+                        logger.info(f"Skipped (complete) in STEP 2: {local_path}")
+                        continue
+
                 # Update status to transferring
                 transfer.status = 'transferring'
                 transfer.started = django.utils.timezone.now()
@@ -1083,11 +1236,26 @@ def transfer_files_async(item_hash):
                 
                 while retry_count < max_retries and not transfer_successful:
                     try:
+                        # Compute the resume offset from the actual on-disk file
+                        # so a partial left by a killed worker is resumed rather
+                        # than restarted from byte 0.
+                        resume_from = 0
+                        if os.path.exists(local_path):
+                            try:
+                                existing = os.path.getsize(local_path)
+                                if 0 < existing < file_size:
+                                    resume_from = existing
+                            except OSError:
+                                resume_from = 0
+
                         logger.info(f"SFTP: {remote_file_path} -> {local_path} ({file_size / 1024 / 1024:.1f}MB)" + 
-                                   (f" [Retry {retry_count+1}/{max_retries}]" if retry_count > 0 else ""))
+                                   (f" [Retry {retry_count+1}/{max_retries}]" if retry_count > 0 else "") +
+                                   (f" [resume from {resume_from}]" if resume_from > 0 else ""))
                         
-                        # Progress callback with throttling
-                        last_update = [0]
+                        # Progress callback with throttling. Seed last_update with
+                        # the resume offset so a resumed transfer does not fire a
+                        # spurious save on the first callback.
+                        last_update = [resume_from]
                         update_interval = 1024 * 1024
                         
                         def progress_callback(bytes_so_far, bytes_total):
@@ -1101,18 +1269,29 @@ def transfer_files_async(item_hash):
                                 logger.debug(f"Could not update transfer progress: {e}")
                         
                         # Download file with progress tracking + stall watchdog.
-                        # _sftp_get_with_timeout raises SFTPStallTimeout if sftp.get()
-                        # hangs when the seedbox stops sending data without closing
-                        # the SSH channel — without this, a dead seedbox can hold
-                        # the Celery worker hostage for up to task_time_limit (1h).
-                        # SFTP_STALL_TIMEOUT_SECONDS is the no-progress stall window,
-                        # NOT a wall-clock cap on the whole transfer.
+                        # _sftp_get_with_timeout raises SFTPStallTimeout if the
+                        # download hangs when the seedbox stops sending data
+                        # without closing the SSH channel — without this, a dead
+                        # seedbox can hold the Celery worker hostage for up to
+                        # task_time_limit. SFTP_STALL_TIMEOUT_SECONDS is the
+                        # no-progress stall window, NOT a wall-clock cap on the
+                        # whole transfer.
                         _sftp_get_with_timeout(
                             sftp, remote_file_path, local_path,
                             callback=progress_callback,
                             stall_timeout=SFTP_STALL_TIMEOUT_SECONDS,
+                            resume_from=resume_from,
                         )
                         
+                        # Verify the file is complete on disk before marking the
+                        # row completed; a mismatch raises so the retry path below
+                        # handles it.
+                        if os.path.getsize(local_path) != file_size:
+                            raise IOError(
+                                f"size mismatch after transfer: "
+                                f"{os.path.getsize(local_path)} != {file_size}"
+                            )
+
                         # Update transfer record - mark as completed
                         transfer.bytes_transferred = file_size
                         transfer.status = 'completed'
@@ -1123,6 +1302,18 @@ def transfer_files_async(item_hash):
                         copied_count += 1
                         transfer_successful = True
                         
+                    except (SoftTimeLimitExceeded, TimeLimitExceeded):
+                        # The task's soft/hard time limit fired mid-transfer. Do
+                        # NOT count this as a copy failure and do NOT burn one of
+                        # the 3 retries: leave the partial file and the
+                        # 'transferring' row in place and re-raise so the task
+                        # ends cleanly. check_stalled_transfers -> Phase B will
+                        # re-dispatch, and STEP 2 resumes from the partial.
+                        logger.warning(
+                            f"[transfer_files_async] Task time limit reached while "
+                            f"copying {remote_file_path}; leaving partial for resume"
+                        )
+                        raise
                     except Exception as e:
                         logger.error(f"Failed to copy {remote_file_path}: {e}")
                         retry_count += 1
@@ -1468,7 +1659,7 @@ def postprocess_item(item_hash):
         
         try:
             logger.info(f"[postprocess_item] Queuing async file transfer for {item.name} with 5-second countdown")
-            transfer_files_async.apply_async(args=[item_hash], countdown=5)
+            dispatch_transfer(item_hash, countdown=5)
             ItemHistory.objects.create(item=item, details='Queued async file transfer (5s countdown)')
             logger.info(f"[postprocess_item] Successfully queued transfer_files_async for {item.name}")
         except Exception as e:
@@ -1640,10 +1831,11 @@ def _legacy_check_stalled_transfers():
     # 2. bytes_transferred hasn't changed (modified time tracks this)
     transferring = FileTransfer.objects.filter(status='transferring')
     for transfer in transferring:
+        transfer_stall_threshold = stall_threshold_for(transfer.file_size)
         # Check if transfer started more than 5 minutes ago
-        if transfer.started and transfer.started < stall_threshold:
+        if transfer.started and transfer.started < transfer_stall_threshold:
             # Check if any progress was made in the last 5 minutes
-            if transfer.modified < stall_threshold:
+            if transfer.modified < transfer_stall_threshold:
                 logger.warning(f"Stalled transfer detected: {transfer.filename} for item {transfer.item.name[:50]} - no progress for 5+ minutes")
                 
                 transfer.status = 'failed'
@@ -1685,7 +1877,7 @@ def _legacy_check_stalled_transfers():
             # No transfers - queue a new transfer
             logger.info(f"Item {item.name} is PostProcessing but has no transfers, queuing transfer")
             try:
-                transfer_files_async.delay(item.hash)
+                dispatch_transfer(item.hash)
                 logger.info(f"Successfully queued transfer for {item.name}")
             except Exception as e:
                 logger.error(f"Failed to queue transfer for {item.name}: {e}")
@@ -1752,7 +1944,7 @@ def _legacy_check_stalled_transfers():
                         item=item,
                         details='Requeued by check_stalled_transfers: transfers deleted, transfer_files_async dispatched',
                     )
-                    transfer_files_async.delay(item.hash)
+                    dispatch_transfer(item.hash)
                 except Exception as e:
                     logger.error(f"Failed to requeue transfer for {item.name}: {e}")
             elif all_completed:
@@ -1850,7 +2042,6 @@ def check_stalled_transfers():
 
         # === Unified state machine (Phase 5) ===
         now = timezone.now()
-        stall_threshold = now - timedelta(seconds=STALL_THRESHOLD_SECONDS)
         stalled_count = 0
 
         # Phase A: reset "Completed but not really" items to PostProcessing.
@@ -1885,8 +2076,9 @@ def check_stalled_transfers():
         # (modified time tracks bytes_transferred changes).
         transferring = FileTransfer.objects.filter(status='transferring')
         for transfer in transferring:
-            if transfer.started and transfer.started < stall_threshold:
-                if transfer.modified < stall_threshold:
+            transfer_stall_threshold = stall_threshold_for(transfer.file_size)
+            if transfer.started and transfer.started < transfer_stall_threshold:
+                if transfer.modified < transfer_stall_threshold:
                     logger.warning(
                         f"Stalled transfer detected: {transfer.filename} for item "
                         f"{transfer.item.name[:50]} - no progress for 5+ minutes"
@@ -1925,7 +2117,7 @@ def check_stalled_transfers():
                     # workers whose bytes_transferred would reset to 0.
                     transfers = FileTransfer.objects.filter(item=item)
                     transfers.filter(status__in=['pending', 'failed']).delete()
-                    transfer_files_async.delay(item.hash)
+                    dispatch_transfer(item.hash)
 
         if stalled_count > 0:
             logger.info(f"Detected and failed {stalled_count} stalled transfers")

@@ -12,7 +12,7 @@ run indefinitely (subject to the 24h SFTP_MAX_TRANSFER_SECONDS cap).
 """
 import threading
 import time
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
@@ -28,7 +28,7 @@ def test_stall_detector_fires_on_no_progress():
 
     progress_state = {'count': 0, 'stop': False}
 
-    def fake_get(remote, local, callback=None):
+    def fake_get(sftp_obj, remote, local, callback=None, resume_from=0):
         # Emit one progress callback then go silent. Hold the thread
         # until the watchdog decides we've stalled.
         callback(100, 1_000_000)
@@ -38,13 +38,12 @@ def test_stall_detector_fires_on_no_progress():
         # watchdog; emulate by raising.
         raise ConnectionError("channel closed by watchdog")
 
-    sftp.get = fake_get
-
     # Tight stall_timeout (1s) so the test runs fast. The first callback
     # gives us a 1s grace; then no progress fires the detector.
     start = time.monotonic()
-    with pytest.raises(SFTPStallTimeout) as exc_info:
-        _sftp_get_with_timeout(sftp, '/remote', '/local', callback, stall_timeout=1)
+    with patch('itemqueue.tasks.download_resumable', fake_get):
+        with pytest.raises(SFTPStallTimeout) as exc_info:
+            _sftp_get_with_timeout(sftp, '/remote', '/local', callback, stall_timeout=1)
     elapsed = time.monotonic() - start
     progress_state['stop'] = True  # let the worker thread exit
 
@@ -63,20 +62,19 @@ def test_active_transfer_not_interrupted_by_stall_detector():
     sftp = MagicMock()
     callback = MagicMock()
 
-    def fake_get(remote, local, callback=None):
+    def fake_get(sftp_obj, remote, local, callback=None, resume_from=0):
         # Dense progress: 30 callbacks over ~1s (one every 33ms).
         for i in range(30):
             callback((i + 1) * 1000, 1_000_000)
             time.sleep(0.033)
         # Return cleanly.
 
-    sftp.get = fake_get
-
     # stall_timeout=5 is much longer than the 33ms callback interval, so the
     # watchdog's poll loop sees fresh progress every cycle. The 1s total
     # runtime is well under the 5s stall threshold.
     start = time.monotonic()
-    _sftp_get_with_timeout(sftp, '/remote', '/local', callback, stall_timeout=5)
+    with patch('itemqueue.tasks.download_resumable', fake_get):
+        _sftp_get_with_timeout(sftp, '/remote', '/local', callback, stall_timeout=5)
     elapsed = time.monotonic() - start
 
     # Transfer completed without being stalled.
@@ -93,7 +91,7 @@ def test_max_total_safety_cap():
 
     progress_state = {'stop': False}
 
-    def fake_get(remote, local, callback=None):
+    def fake_get(sftp_obj, remote, local, callback=None, resume_from=0):
         # Active progress for ~3s.
         for i in range(15):
             if progress_state['stop']:
@@ -102,12 +100,11 @@ def test_max_total_safety_cap():
             time.sleep(0.2)
         raise ConnectionError("unreachable")
 
-    sftp.get = fake_get
-
     start = time.monotonic()
-    with pytest.raises(SFTPStallTimeout):
-        _sftp_get_with_timeout(sftp, '/remote', '/local', callback,
-                               stall_timeout=10, max_total=1)
+    with patch('itemqueue.tasks.download_resumable', fake_get):
+        with pytest.raises(SFTPStallTimeout):
+            _sftp_get_with_timeout(sftp, '/remote', '/local', callback,
+                                   stall_timeout=10, max_total=1)
     elapsed = time.monotonic() - start
     progress_state['stop'] = True
 
