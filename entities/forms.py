@@ -179,5 +179,12 @@ class SeedboxModalForm(ModalModelForm):
     
     class Meta:
         model = Seedbox
-        fields = ['name', 'host', 'port', 'username', 'auth_type', 'password', 'ssh_key', 'base_download_folder']
+        fields = ['name', 'host', 'port', 'username', 'auth_type', 'password', 'ssh_key', 'base_download_folder', 'sftp_listing_mode']
+        help_texts = {
+            'sftp_listing_mode': (
+                "'auto' probes the seedbox the first time it is used and remembers "
+                "which method worked. Leave it on auto unless you know your SFTP "
+                "server's capabilities."
+            ),
+        }
 

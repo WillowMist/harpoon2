@@ -32,9 +32,9 @@ class DownloaderAdmin(admin.ModelAdmin):
 
 @admin.register(Seedbox)
 class SeedboxAdmin(admin.ModelAdmin):
-    list_display = ['name', 'host', 'port', 'username', 'auth_type']
+    list_display = ['name', 'host', 'port', 'username', 'auth_type', 'sftp_listing_mode']
     search_fields = ['name', 'host', 'username']
-    fields = ['name', 'host', 'port', 'username', 'auth_type', 'password', 'ssh_key', 'base_download_folder']
+    fields = ['name', 'host', 'port', 'username', 'auth_type', 'password', 'ssh_key', 'base_download_folder', 'sftp_listing_mode']
 
 
 @admin.register(CachedDownloaderStatus)

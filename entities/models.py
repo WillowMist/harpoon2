@@ -173,7 +173,13 @@ class Seedbox(models.Model):
         ('password', 'Username/Password'),
         ('key', 'SSH Key'),
     ]
-    
+
+    SFTP_LISTING_MODE_CHOICES = [
+        ('auto', 'Auto-detect (probe once, then remember)'),
+        ('listdir_attr', 'listdir_attr - one round-trip per directory'),
+        ('listdir_stat', 'listdir + stat per file - works everywhere, slower'),
+    ]
+
     name = models.CharField(max_length=30, unique=True)
     host = models.CharField(max_length=255)
     port = models.IntegerField(default=22)
@@ -182,6 +188,18 @@ class Seedbox(models.Model):
     password = models.CharField(max_length=255, blank=True, null=True)
     ssh_key = models.TextField(blank=True, null=True)
     base_download_folder = models.CharField(max_length=400, blank=True, null=True, help_text="Base path on seedbox for downloads (e.g., /home/user/downloads)")
+    sftp_listing_mode = models.CharField(
+        max_length=20,
+        choices=SFTP_LISTING_MODE_CHOICES,
+        default='auto',
+        help_text=(
+            "How to list remote directories over SFTP. 'listdir_attr' asks the "
+            "server for each entry's size and mode in the directory read, so a "
+            "directory costs one round-trip instead of one per file - but not "
+            "every SFTP server supports it. 'auto' probes the seedbox the first "
+            "time it is used and remembers the method that worked."
+        ),
+    )
 
     def __str__(self):
         return self.name
