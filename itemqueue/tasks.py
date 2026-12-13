@@ -1323,10 +1323,39 @@ def transfer_files_async(item_hash):
                         logger.info(f"Skipped (complete) in STEP 2: {local_path}")
                         continue
 
-                # Update status to transferring
-                transfer.status = 'transferring'
-                transfer.started = django.utils.timezone.now()
-                transfer.save()
+                # Update status to transferring.
+                #
+                # Use a queryset .update() rather than model.save(). Django's
+                # save() tries an UPDATE first and, if it affects no rows,
+                # falls through to an INSERT. If the recovery pass removed this
+                # row underneath us, that INSERT trips the
+                # (item, filename) unique constraint and aborts the whole
+                # transfer with "duplicate key value violates unique
+                # constraint". An UPDATE that matches nothing is simply a
+                # no-op, and the row is re-created below instead.
+                updated = FileTransfer.objects.filter(pk=transfer.pk).update(
+                    status='transferring',
+                    started=django.utils.timezone.now(),
+                )
+                if not updated:
+                    # The row was deleted while we held it (the recovery pass
+                    # removes pending/failed rows). Re-create it so the
+                    # transfer can continue.
+                    logger.warning(
+                        f"[transfer_files_async] Transfer row for {filename} "
+                        f"disappeared mid-flight; re-creating it"
+                    )
+                    transfer, _created = FileTransfer.objects.get_or_create(
+                        item=item,
+                        filename=filename,
+                        defaults={
+                            'remote_path': remote_file_path,
+                            'local_path': local_path,
+                            'file_size': file_size,
+                            'status': 'transferring',
+                            'started': django.utils.timezone.now(),
+                        },
+                    )
                 
                 retry_count = 0
                 max_retries = 3
@@ -1390,11 +1419,28 @@ def transfer_files_async(item_hash):
                                 f"{os.path.getsize(local_path)} != {file_size}"
                             )
 
-                        # Update transfer record - mark as completed
-                        transfer.bytes_transferred = file_size
-                        transfer.status = 'completed'
-                        transfer.completed = django.utils.timezone.now()
-                        transfer.save()
+                        # Update transfer record - mark as completed.
+                        # Same reasoning as the 'transferring' update above:
+                        # an UPDATE that matches no rows must not fall
+                        # through to an INSERT.
+                        updated = FileTransfer.objects.filter(pk=transfer.pk).update(
+                            bytes_transferred=file_size,
+                            status='completed',
+                            completed=django.utils.timezone.now(),
+                        )
+                        if not updated:
+                            transfer, _created = FileTransfer.objects.get_or_create(
+                                item=item,
+                                filename=filename,
+                                defaults={
+                                    'remote_path': remote_file_path,
+                                    'local_path': local_path,
+                                    'file_size': file_size,
+                                    'bytes_transferred': file_size,
+                                    'status': 'completed',
+                                    'completed': django.utils.timezone.now(),
+                                },
+                            )
                         
                         ItemHistory.objects.create(item=item, details=f'Copied {filename}')
                         copied_count += 1

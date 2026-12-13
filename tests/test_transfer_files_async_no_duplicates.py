@@ -81,10 +81,13 @@ def test_get_or_create_lookup_keys_are_item_and_filename():
     The get_or_create must look up by exactly these two fields so the
     DB-level lookup catches the race correctly."""
     src = inspect.getsource(transfer_files_async)
-    # Find every get_or_create call
+    # Find every get_or_create call. There are at least two - the completed
+    # and pending branches in the per-file setup. The copy loop adds more:
+    # if the recovery pass deletes a row underneath a running task, it is
+    # re-created rather than re-inserted into a broken constraint.
     occurrences = src.count("FileTransfer.objects.get_or_create(")
-    assert occurrences == 2, (
-        f"Expected 2 get_or_create calls in transfer_files_async "
+    assert occurrences >= 2, (
+        f"Expected at least 2 get_or_create calls in transfer_files_async "
         f"(completed + pending branches), found {occurrences}"
     )
     # Each one must look up by item= and filename=
