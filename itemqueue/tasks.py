@@ -2,7 +2,7 @@ from celery import shared_task
 from celery.exceptions import SoftTimeLimitExceeded, TimeLimitExceeded
 from django.conf import settings
 from itemqueue.models import Item, ItemHistory, FileTransfer
-from entities.models import Downloader
+from entities.models import Downloader, Seedbox
 from users.models import Notification
 from django.db import OperationalError, InterfaceError, DatabaseError, transaction
 from django.db.models import Q
@@ -19,7 +19,7 @@ import glob
 import re
 from dplibs.filesystem import safe_rename
 from dplibs.retry import _sftp_connect_with_retry
-from dplibs.sftp import download_resumable
+from dplibs.sftp import collect_files, download_resumable
 
 
 def _get_redis_client():
@@ -44,6 +44,108 @@ logger = logging.getLogger(__name__)
 # inspect endpoint on every call; the 5s cache stops beat ticks (20s apart)
 # from hammering it. {'value': count, 'ts': monotonic timestamp}.
 _active_count_cache = {'value': 0, 'ts': 0}
+
+
+class _TransferLease:
+    """Per-hash lease held for the lifetime of a transfer task.
+
+    Phase 6-01's per-hash Redis semaphore stops two workers from transferring
+    the same item at once. The lease key carries a TTL so a worker that dies
+    mid-transfer has its slot released by expiry rather than held forever.
+
+    The TTL has to outlast the task's *setup* phase, not just its transfer
+    phase. For a torrent with thousands of files the remote walk alone takes
+    minutes, and a lease whose TTL expires mid-walk lets a second worker in
+    to duplicate the work. The TTL is therefore refreshed from a daemon
+    thread for as long as the worker is alive: a live task keeps the lease,
+    and a dead worker's lease still expires on its own within one refresh
+    interval plus the TTL.
+    """
+
+    TTL_SECONDS = 300
+    REFRESH_SECONDS = 60
+
+    def __init__(self, item_hash):
+        self.item_hash = item_hash
+        self.key = f"transfer_lock:{item_hash}"
+        self.held = False
+        self._stop = threading.Event()
+        self._thread = None
+
+    def acquire(self):
+        """Take the lease.
+
+        Returns True when acquired, False when another worker already holds
+        it - the caller must then exit without doing any work.
+        """
+        import redis
+        redis_client = _get_redis_client()
+        count = redis_client.incr(self.key)
+        if count > 1:
+            redis_client.decr(self.key)
+            logger.info(
+                f"[transfer_files_async] Item {self.item_hash} already being "
+                f"transferred by another worker (count={count}), exiting"
+            )
+            return False
+        redis_client.expire(self.key, self.TTL_SECONDS)
+        self.held = True
+        self._thread = threading.Thread(
+            target=self._refresh_loop, daemon=True,
+            name=f"transfer-lease-{self.item_hash[:12]}",
+        )
+        self._thread.start()
+        return True
+
+    def _refresh_loop(self):
+        while not self._stop.wait(self.REFRESH_SECONDS):
+            try:
+                redis_client = _get_redis_client()
+                if redis_client.get(self.key) is not None:
+                    redis_client.expire(self.key, self.TTL_SECONDS)
+            except Exception as e:
+                logger.debug(
+                    f"[transfer_files_async] Lease refresh failed for "
+                    f"{self.item_hash}: {e}"
+                )
+
+    def release(self):
+        """Release the lease and stop the refresh thread."""
+        self._stop.set()
+        if not self.held:
+            return
+        self.held = False
+        try:
+            import redis
+            redis_client = _get_redis_client()
+            redis_client.decr(self.key)
+        except Exception as e:
+            logger.warning(
+                f"[transfer_files_async] Redis DECR failed for "
+                f"{self.item_hash}: {e}"
+            )
+
+
+def _transfer_in_flight(item_hash):
+    """True when a worker is actively transferring this item.
+
+    The 06-01 per-hash lease key exists exactly while a worker holds the
+    item. check_stalled_transfers must not requeue an item a live worker is
+    already working: requeueing deletes the pending FileTransfer rows that
+    worker is still creating, which is what stopped the two large
+    ROM-collection torrents from ever fetching anything.
+    """
+    try:
+        redis_client = _get_redis_client()
+        return bool(redis_client.exists(f"transfer_lock:{item_hash}"))
+    except Exception as e:
+        # Redis down -> assume not in flight so recovery still runs. The
+        # semaphore itself fails open the same way.
+        logger.debug(
+            f"[_transfer_in_flight] Redis unavailable ({e}); assuming "
+            f"{item_hash} is not in flight"
+        )
+        return False
 
 
 def _active_transfer_count():
@@ -111,10 +213,19 @@ SFTP_MAX_TRANSFER_SECONDS = int(os.environ.get('SFTP_MAX_TRANSFER_SECONDS', '864
 # change is independent of the recovery loop's behavior.
 STALL_THRESHOLD_SECONDS = int(os.environ.get('STALL_THRESHOLD_SECONDS', '300'))
 
-# PIPE-03: cooldown between recovery dispatches for the same Item. Tighter
-# than the legacy 5-minute Block B cooldown; Item.last_recovery_at is the
-# single source of truth for the gate.
-RECOVERY_COOLDOWN_SECONDS = 60
+# PIPE-03: cooldown between recovery dispatches for the same Item.
+# Item.last_recovery_at is the single source of truth for the gate.
+#
+# This must be at least the stall threshold (300s). The legacy Block B
+# cooldown was 5 minutes for exactly this reason: its comment said "A 5-min
+# cooldown matches stall_threshold and gives transfer_files_async time to
+# actually create and process the full set before we consider re-recovering".
+# The Phase 5-03 rewrite tightened it to 60s, which is invisible for a normal
+# item (it finishes in seconds) but fatal for a torrent with thousands of
+# files: the remote walk alone took longer than the cooldown, so the
+# recovery pass deleted the FileTransfer rows the running task was still
+# creating, every 60 seconds, and the item never fetched anything.
+RECOVERY_COOLDOWN_SECONDS = int(os.environ.get('RECOVERY_COOLDOWN_SECONDS', '300'))
 
 # PIPE-01: hard cap on retry_postprocessing attempts. The 4th invocation is
 # a no-op (marks the item Failed). Pin this constant; operators can raise it
@@ -648,20 +759,9 @@ def transfer_files_async(item_hash):
     # later arrivals see count > 1 and exit cleanly without taking a DB
     # connection or a worker slot.
     import redis
-    redis_client = _get_redis_client()
-    semaphore_key = f"transfer_lock:{item_hash}"
+    lease = _TransferLease(item_hash)
     try:
-        count = redis_client.incr(semaphore_key)
-        if count > 1:
-            redis_client.decr(semaphore_key)
-            logger.info(
-                f"[transfer_files_async] Item {item_hash} already being "
-                f"transferred by another worker (count={count}), exiting"
-            )
-            return
-        # 5-minute TTL covers worker-death cleanup: a worker that dies
-        # mid-transfer releases its slot via expiry, not a held-forever key.
-        redis_client.expire(semaphore_key, 300)
+        acquired = lease.acquire()
     except redis.RedisError as e:
         # Redis-down = fail OPEN: proceed without the semaphore. The DB row
         # lock from Phase 5-04 remains defense-in-depth.
@@ -669,7 +769,11 @@ def transfer_files_async(item_hash):
             f"[transfer_files_async] Redis unavailable ({e}); proceeding "
             f"without per-hash semaphore for {item_hash}"
         )
-        redis_client = None
+        acquired = None
+
+    if acquired is False:
+        # Another worker already holds this item's lease.
+        return
 
     try:
         logger.info(f"[transfer_files_async] ========== Processing item: {item.name} ({item.status}) ==========")
@@ -850,8 +954,7 @@ def transfer_files_async(item_hash):
             # Build transfer list
             # For single-file torrents, only transfer that specific file
             # For multi-file torrents, recursively transfer all files from the directory
-            transfer_list = []  # List of (remote_path, relative_path) tuples
-            import stat as stat_module_list
+            transfer_list = []  # List of (remote_path, relative_path, size) tuples
             
             # Use temp_folder for transfer if Blackhole, else use final_folder
             item_folder = temp_folder if temp_folder else final_folder
@@ -910,9 +1013,9 @@ def transfer_files_async(item_hash):
                     else:
                         full_remote_path = os.path.join(remote_dir, media_file)
                         # Verify the file exists
-                        sftp.stat(full_remote_path)
+                        single_stat = sftp.stat(full_remote_path)
                         # Use just the filename as the relative path so it transfers to item_folder/filename
-                        transfer_list.append((full_remote_path, media_file))
+                        transfer_list.append((full_remote_path, media_file, single_stat.st_size))
                         logger.info(f"Single-file torrent detected: {media_file} (from torrent: {torrent_name})")
                 except Exception as e:
                     logger.error(f"Cannot process single-file torrent in {remote_dir}: {e} - aborting transfer")
@@ -926,7 +1029,7 @@ def transfer_files_async(item_hash):
                 logger.info(f"[transfer_files_async] Single file: adding {files_to_copy} from {remote_dir}")
                 for filename in files_to_copy:
                     remote_path = os.path.join(remote_dir, filename)
-                    transfer_list.append((remote_path, filename))
+                    transfer_list.append((remote_path, filename, None))
                 logger.info(f"[transfer_files_async] Added {len(transfer_list)} files to transfer list")
             
             # Transfer ALL files in the directory (handles both multi-file torrents and single-file torrents without media)
@@ -935,68 +1038,58 @@ def transfer_files_async(item_hash):
                 # Multi-file torrent: recursively traverse directories
                 actual_remote_dir = remote_dir
                 try:
-                    remote_files = sftp.listdir(actual_remote_dir)
-                    logger.info(f"[transfer_files_async] Found {len(remote_files)} files in {actual_remote_dir}")
+                    # stat() rather than listdir() for the fail-fast check:
+                    # listdir() reads every name in the directory, which for a
+                    # torrent with thousands of files is the single most
+                    # expensive thing this function can do - and the walk
+                    # immediately reads them all again.
+                    sftp.stat(actual_remote_dir)
                 except Exception as e:
                     logger.error(f"Cannot access remote directory {actual_remote_dir}: {e}")
                     sftp.close()
                     ssh.close()
                     return
                 
-                def walk_remote_sftp(sftp_obj, remote_path, base_remote_dir, relative_prefix=''):
-                    """Recursively walk remote directory and collect files while preserving structure."""
-                    nonlocal transfer_list
-                    logger.warning(f"[walk_remote_sftp] Walking {remote_path}, files_to_copy={files_to_copy}, downloader={downloader.downloadertype}")
+                logger.warning(
+                    f"[walk_remote_sftp] Walking {actual_remote_dir}, "
+                    f"files_to_copy={files_to_copy}, downloader={downloader.downloadertype}"
+                )
+                walked, listing_mode = collect_files(
+                    sftp, actual_remote_dir,
+                    files_to_copy=files_to_copy,
+                    mode=seedbox.sftp_listing_mode,
+                )
+                transfer_list.extend(walked)
+                logger.info(
+                    f"[transfer_files_async] walk_remote_sftp completed, "
+                    f"transfer_list has {len(transfer_list)} items"
+                )
+
+                # Remember which listing method this seedbox supports so the
+                # probe only happens once. 'auto' is resolved on first use;
+                # after that the seedbox row carries the concrete method.
+                if seedbox.sftp_listing_mode == 'auto' and listing_mode != 'auto':
                     try:
-                        remote_items = sftp_obj.listdir(remote_path)
-                        logger.info(f"[walk_remote_sftp] Found {len(remote_items)} items in {remote_path}: {remote_items[:10]}")
+                        Seedbox.objects.filter(pk=seedbox.pk).update(
+                            sftp_listing_mode=listing_mode
+                        )
+                        seedbox.sftp_listing_mode = listing_mode
+                        logger.info(
+                            f"[transfer_files_async] Seedbox {seedbox.name} supports "
+                            f"{listing_mode} for remote listings; remembering it"
+                        )
                     except Exception as e:
-                        logger.warning(f"Cannot access remote directory {remote_path}: {e}")
-                        return
-                    
-                    for item_name in remote_items:
-                        remote_item_path = os.path.join(remote_path, item_name)
-                        relative_item_path = os.path.join(relative_prefix, item_name) if relative_prefix else item_name
-                        
-                        # Check if it's a directory or file first (needed for AirDC++ filtering)
-                        try:
-                            item_stat = sftp_obj.stat(remote_item_path)
-                            is_dir = stat_module_list.S_ISDIR(item_stat.st_mode)
-                        except Exception as e:
-                            logger.warning(f"Cannot stat {remote_item_path}: {e}")
-                            continue
-                        
-                        # For all downloaders, only transfer items matching files_to_copy list (if specified)
-                        if files_to_copy:
-                            # Check if this file/folder matches any in files_to_copy
-                            logger.info(f"[transfer_files_async] files_to_copy={files_to_copy}, checking {item_name}")
-                            if item_name not in files_to_copy:
-                                logger.debug(f"[transfer_files_async] Skipping {item_name} (not in files_to_copy)")
-                                continue
-                        
-                        # Skip hidden files, images, HTML
-                        if item_name.startswith('.') or item_name.endswith('.jpg') or item_name.endswith('.html'):
-                            continue
-                        
-                        logger.info(f"[walk_remote_sftp] Processing item {item_name}, is_dir={is_dir}")
-                        
-                        # Handle directories and files
-                        if is_dir:
-                            # Recursively walk subdirectories
-                            logger.info(f"[walk_remote_sftp] Recursing into directory {item_name}")
-                            walk_remote_sftp(sftp_obj, remote_item_path, base_remote_dir, relative_item_path)
-                        else:
-                            # It's a file, add to transfer list
-                            logger.info(f"[walk_remote_sftp] Adding file {item_name} to transfer list")
-                            transfer_list.append((remote_item_path, relative_item_path))
-                
-                walk_remote_sftp(sftp, actual_remote_dir, actual_remote_dir)
-                logger.info(f"[transfer_files_async] walk_remote_sftp completed, transfer_list has {len(transfer_list)} items")
+                        logger.warning(
+                            f"[transfer_files_async] Could not persist listing mode for "
+                            f"seedbox {seedbox.name}: {e}"
+                        )
             logger.info(f"[transfer_files_async] Found {len(transfer_list)} files to transfer for {item.name} (including nested directories)")
             
             # STEP 1: Create FileTransfer records UPFRONT for ALL files
             # This ensures the dashboard shows correct total size from the start
-            # transfer_list now contains (remote_path, relative_path) tuples.
+            # transfer_list now contains (remote_path, relative_path, size) tuples.
+            # The size comes from the directory listing, so STEP 1 does not have
+            # to STAT every file again.
             #
             # The per-file loop below (around line 770) handles dedup correctly:
             # reuses completed transfers, leaves in-flight ones alone, deletes
@@ -1027,10 +1120,10 @@ def transfer_files_async(item_hash):
             if transfer_list:
                 seen = set()
                 deduped = []
-                for _rp, _fp in transfer_list:
+                for _rp, _fp, _sz in transfer_list:
                     if _fp not in seen:
                         seen.add(_fp)
-                        deduped.append((_rp, _fp))
+                        deduped.append((_rp, _fp, _sz))
                 if len(deduped) < len(transfer_list):
                     logger.debug(
                         f"[transfer_files_async] Deduped transfer_list "
@@ -1039,7 +1132,7 @@ def transfer_files_async(item_hash):
                     transfer_list = deduped
     
             total_remote_size = 0  # Sum of every remote file's size, written to item.size
-            for remote_file_path, relative_path in transfer_list:
+            for remote_file_path, relative_path, known_size in transfer_list:
                 # Build local path preserving folder structure
                 local_path = os.path.join(item_folder, relative_path)
 
@@ -1047,14 +1140,19 @@ def transfer_files_async(item_hash):
                 local_dir = os.path.dirname(local_path)
                 os.makedirs(local_dir, exist_ok=True)
 
-                # Get remote file size
-                try:
-                    file_stat = sftp.stat(remote_file_path)
-                    file_size = file_stat.st_size
+                # Get remote file size. The listing already told us, so the
+                # common case costs no extra round-trip.
+                if known_size is not None:
+                    file_size = known_size
                     total_remote_size += file_size
-                except Exception as e:
-                    logger.warning(f"Cannot stat {remote_file_path}: {e}")
-                    continue
+                else:
+                    try:
+                        file_stat = sftp.stat(remote_file_path)
+                        file_size = file_stat.st_size
+                        total_remote_size += file_size
+                    except Exception as e:
+                        logger.warning(f"Cannot stat {remote_file_path}: {e}")
+                        continue
                 
                 # Classify the on-disk state of this file relative to its remote
                 # size. Drives the per-file decision below (skip / resume / fresh).
@@ -1567,14 +1665,7 @@ def transfer_files_async(item_hash):
             except:
                 pass
     finally:
-        if redis_client is not None:
-            try:
-                redis_client.decr(semaphore_key)
-            except redis.RedisError as e:
-                logger.warning(
-                    f"[transfer_files_async] Redis DECR failed for "
-                    f"{item_hash}: {e}"
-                )
+        lease.release()
 
 
 @shared_task
@@ -1912,6 +2003,12 @@ def _legacy_check_stalled_transfers():
                         f"already requeued within the last 5 minutes"
                     )
                     continue
+                if _transfer_in_flight(item.hash):
+                    logger.debug(
+                        f"Skipping requeue for {item.hash}: a transfer task is "
+                        f"already active for it"
+                    )
+                    continue
                 logger.info(f"Item {item.name} has failed/pending transfers, requeueing transfer")
                 # Preserve both completed AND transferring transfers:
                 # - completed: real progress we don't want to redo
@@ -2101,6 +2198,16 @@ def check_stalled_transfers():
             Q(last_recovery_at__lt=now - timedelta(seconds=RECOVERY_COOLDOWN_SECONDS))
         )
         for item in candidates:
+            # A live worker already holds this item's lease. Requeueing it
+            # would delete the pending FileTransfer rows that worker is
+            # still creating, and dispatch a duplicate that the lease turns
+            # away anyway.
+            if _transfer_in_flight(item.hash):
+                logger.debug(
+                    f"Skipping requeue for {item.hash}: a transfer task is "
+                    f"already active for it"
+                )
+                continue
             with transaction.atomic():
                 if _recover_one_item(item, now):
                     # Write the cooldown marker BEFORE .delay() (race fix from

@@ -18,7 +18,7 @@ from django.utils import timezone
 from freezegun import freeze_time
 
 from itemqueue.models import Item, FileTransfer
-from itemqueue.tasks import check_stalled_transfers
+from itemqueue.tasks import RECOVERY_COOLDOWN_SECONDS, check_stalled_transfers
 
 
 @pytest.fixture(autouse=True)
@@ -65,9 +65,15 @@ def test_cooldown_uses_last_recovery_at_column_not_itemhistory():
     reason="PIPELINE_HARDENING_ENABLED is off; legacy path active",
 )
 @pytest.mark.django_db
-def test_60s_cooldown_blocks_second_check(db):
-    """PIPE-03 behavioral: 30s after recovery, the next check skips the item;
-    at 61s the cooldown has elapsed and the next check proceeds."""
+def test_recovery_cooldown_blocks_second_check(db):
+    """PIPE-03 behavioral: inside the cooldown the next check skips the item;
+    once it has elapsed the next check proceeds.
+
+    The cooldown is RECOVERY_COOLDOWN_SECONDS, not a literal, because it has
+    to be at least the stall threshold - the legacy Block B cooldown was 5
+    minutes for exactly that reason and the Phase 5-03 rewrite tightened it
+    to 60s, which broke torrents whose remote walk took longer than that.
+    """
     item = Item.objects.create(
         hash='C' * 40, name='C', status='PostProcessing',
         last_recovery_at=timezone.now(),
@@ -78,13 +84,13 @@ def test_60s_cooldown_blocks_second_check(db):
 
     start = timezone.now()
     with freeze_time(start) as frozen:
-        # 30s in: still inside the 60s cooldown, the check skips the item.
-        frozen.tick(delta=datetime.timedelta(seconds=30))
+        # Inside the cooldown the check skips the item.
+        frozen.tick(delta=datetime.timedelta(seconds=RECOVERY_COOLDOWN_SECONDS - 30))
         with patch('itemqueue.tasks.dispatch_transfer') as mock_delay:
             check_stalled_transfers()
         mock_delay.assert_not_called()
 
-        # 61s in: cooldown elapsed, the check recovers the item and dispatches.
+        # Cooldown elapsed: the check recovers the item and dispatches.
         frozen.tick(delta=datetime.timedelta(seconds=31))
         with patch('itemqueue.tasks.dispatch_transfer') as mock_delay2:
             check_stalled_transfers()

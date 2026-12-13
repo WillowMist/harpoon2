@@ -43,7 +43,8 @@ def test_transfer_list_is_deduped_before_per_file_loop():
     )
     # The dedup must happen BEFORE the per-file loop
     seen_idx = src.find("seen = set()")
-    per_file_idx = src.find("for remote_file_path, relative_path in transfer_list:")
+    per_file_idx = src.find("in transfer_list:")
+    assert per_file_idx != -1, "per-file loop marker not found"
     assert seen_idx != -1 and per_file_idx != -1, "dedup markers not found"
     assert seen_idx < per_file_idx, (
         f"dedup (line {seen_idx}) must come BEFORE the per-file loop "
